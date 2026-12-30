@@ -1,0 +1,416 @@
+name: Build IG Glass
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/igglass app/src/main/assets app/src/main/res/values
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  maven { url 'https://api.xposed.info/' }
+              }
+          }
+          rootProject.name = 'IGGlass'
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.igglass'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.igglass'
+                  minSdk 33
+                  targetSdk 34
+                  versionCode 3
+                  versionName '3.0'
+              }
+          }
+          dependencies { compileOnly 'de.robv.android.xposed:api:82' }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="IG Glass">
+                  <meta-data android:name="xposedmodule" android:value="true"/>
+                  <meta-data android:name="xposeddescription" android:value="Liquid glass for Instagram"/>
+                  <meta-data android:name="xposedminversion" android:value="93"/>
+                  <meta-data android:name="xposedscope" android:resource="@array/scope"/>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/values/arrays.xml <<'EOF'
+          <resources>
+              <string-array name="scope"><item>com.instagram.android</item></string-array>
+          </resources>
+          EOF
+
+          echo "com.igglass.Main" > app/src/main/assets/xposed_init
+
+          cat > app/src/main/java/com/igglass/Main.java <<'EOF'
+          package com.igglass;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.res.Configuration;
+          import android.graphics.*;
+          import android.os.SystemClock;
+          import android.view.*;
+          import android.widget.*;
+          import java.util.*;
+          import de.robv.android.xposed.*;
+          import de.robv.android.xposed.callbacks.XC_LoadPackage;
+
+          public class Main implements IXposedHookLoadPackage {
+              private final WeakHashMap<Activity, Chat> chats = new WeakHashMap<>();
+
+              @Override
+              public void handleLoadPackage(XC_LoadPackage.LoadPackageParam p) {
+                  if (!p.packageName.equals("com.instagram.android")) return;
+                  XposedHelpers.findAndHookMethod(Activity.class, "onResume", new XC_MethodHook() {
+                      @Override
+                      protected void afterHookedMethod(MethodHookParam param) {
+                          Activity a = (Activity) param.thisObject;
+                          if (!chats.containsKey(a)) {
+                              chats.put(a, new Chat(a));
+                              Toast.makeText(a, "IG Glass 3 активен", Toast.LENGTH_SHORT).show();
+                          }
+                      }
+                  });
+              }
+
+              // Real blur + edge refraction of whatever is behind this view
+              static class Glass extends View {
+                  static final String SHADER =
+                      "uniform shader img; uniform float2 size; uniform float radius;"
+                    + "half4 main(float2 p){ float2 c=p-size*0.5;"
+                    + " float2 q=abs(c)-size*0.5+radius;"
+                    + " float d=length(max(q,0.0))+min(max(q.x,q.y),0.0)-radius;"
+                    + " float edge=smoothstep(-radius*0.6,0.0,d);"
+                    + " half4 col=img.eval(p-normalize(c+0.001)*edge*edge*radius*0.55);"
+                    + " col.rgb+=edge*edge*0.18; return col; }";
+                  private final RenderNode node = new RenderNode("igglass");
+                  private final Paint fill = new Paint(1), rim = new Paint(1);
+                  private final Path clip = new Path();
+                  private final View source;
+
+                  Glass(Context c, View source) {
+                      super(c);
+                      this.source = source;
+                      boolean dark = (c.getResources().getConfiguration().uiMode & 48) == 32;
+                      fill.setColor(dark ? 0x40202020 : 0x59FFFFFF);
+                      rim.setStyle(Paint.Style.STROKE);
+                      rim.setStrokeWidth(c.getResources().getDisplayMetrics().density);
+                      rim.setColor(dark ? 0x55FFFFFF : 0xCCFFFFFF);
+                  }
+
+                  @Override
+                  protected void onDraw(Canvas canvas) {
+                      int w = getWidth(), h = getHeight();
+                      if (w == 0 || h == 0) return;
+                      float r = Math.min(w, h) / 2f;
+                      clip.reset();
+                      clip.addRoundRect(0, 0, w, h, r, r, Path.Direction.CW);
+                      canvas.save();
+                      canvas.clipPath(clip);
+                      if (canvas.isHardwareAccelerated()) {
+                          int[] me = new int[2], src = new int[2];
+                          getLocationInWindow(me);
+                          source.getLocationInWindow(src);
+                          node.setPosition(0, 0, w, h);
+                          RecordingCanvas rc = node.beginRecording(w, h);
+                          try {
+                              TypedArraySafe.background(getContext(), rc);
+                              rc.translate(src[0] - me[0], src[1] - me[1]);
+                              source.draw(rc);
+                          } finally {
+                              node.endRecording();
+                          }
+                          RuntimeShader s = new RuntimeShader(SHADER);
+                          s.setFloatUniform("size", w, h);
+                          s.setFloatUniform("radius", r);
+                          float blur = 9 * getResources().getDisplayMetrics().density;
+                          node.setRenderEffect(RenderEffect.createChainEffect(
+                              RenderEffect.createRuntimeShaderEffect(s, "img"),
+                              RenderEffect.createBlurEffect(blur, blur, Shader.TileMode.CLAMP)));
+                          canvas.drawRenderNode(node);
+                      }
+                      canvas.drawRoundRect(0, 0, w, h, r, r, fill);
+                      canvas.drawRoundRect(1, 1, w - 1, h - 1, r, r, rim);
+                      canvas.restore();
+                  }
+              }
+
+              static class TypedArraySafe {
+                  static void background(Context c, Canvas canvas) {
+                      android.util.TypedValue v = new android.util.TypedValue();
+                      if (c.getTheme().resolveAttribute(android.R.attr.colorBackground, v, true))
+                          canvas.drawColor(v.data);
+                  }
+              }
+
+              static class Chat {
+                  private final Activity a;
+                  private final ViewGroup root;
+                  private final float d;
+                  private final List<View> hidden = new ArrayList<>();
+                  private final List<View> glass = new ArrayList<>();
+                  private FrameLayout overlay;
+                  private String key = "";
+                  private long last;
+              private boolean reported;
+
+                  Chat(Activity a) {
+                      this.a = a;
+                      root = (ViewGroup) a.getWindow().getDecorView();
+                      d = a.getResources().getDisplayMetrics().density;
+                      root.getViewTreeObserver().addOnPreDrawListener(() -> {
+                          long now = SystemClock.uptimeMillis();
+                          if (now - last > 250) {
+                              last = now;
+                              root.post(() -> {
+                                  try { sync(); } catch (Throwable t) { XposedBridge.log(t); }
+                              });
+                          }
+                          return true;
+                      });
+                      root.getViewTreeObserver().addOnScrollChangedListener(() -> {
+                          for (View g : glass) g.invalidate();
+                      });
+                  }
+
+                  private int dp(int x) { return Math.round(x * d); }
+
+                  private void sync() {
+                  View content = root.findViewById(android.R.id.content);
+                  if (content == null) return;
+                  List<View> all = new ArrayList<>();
+                  collect(content, all);
+                  int screen = root.getHeight(), width = root.getWidth();
+                  boolean chat = false;
+                  View back = null, avatar = null, title = null;
+                  List<View> actions = new ArrayList<>();
+                  List<String> texts = new ArrayList<>();
+                  StringBuilder dump = new StringBuilder();
+                  for (View v : all) {
+                      int[] p = new int[2];
+                      v.getLocationInWindow(p);
+                      if (v instanceof EditText && p[1] > screen / 2) chat = true;
+                      int cy = p[1] + v.getHeight() / 2;
+                      if (cy > screen * 0.12f || cy < dp(24) || v.getWidth() == 0) continue;
+                      dump.append(v.getClass().getName()).append(' ').append(p[0]).append(',')
+                          .append(p[1]).append(' ').append(v.getWidth()).append('x')
+                          .append(v.getHeight()).append('\n');
+                      if (v instanceof TextView) {
+                          String t = ((TextView) v).getText().toString();
+                          if (!t.isEmpty() && texts.size() < 2) {
+                              texts.add(t);
+                              if (title == null) title = v;
+                          }
+                          continue;
+                      }
+                      boolean leaf = !(v instanceof ViewGroup) || ((ViewGroup) v).getChildCount() == 0;
+                      if (!leaf || v.getWidth() < dp(16) || v.getWidth() > dp(64)
+                              || v.getHeight() < dp(16) || v.getHeight() > dp(64)) continue;
+                      if (p[0] < dp(40)) back = v;
+                      else if (p[0] > width / 2) actions.add(v);
+                      else if (avatar == null) avatar = v;
+                  }
+                  if (!chat) { clear(); return; }
+                  if (back == null || title == null) {
+                      clear();
+                      if (!reported) {
+                          reported = true;
+                          toast("IG Glass: шапка не найдена. back=" + (back != null)
+                              + " text=" + texts.size() + " icons=" + actions.size());
+                          XposedBridge.log("IGGlass header:\n" + dump);
+                      }
+                      return;
+                  }
+                  String k = texts.toString() + System.identityHashCode(title) + actions.size();
+                  if (k.equals(key)) return;
+                  clear();
+                  key = k;
+                  build(content, back, title, avatar, texts, actions);
+              }
+
+              private void toast(String s) {
+                  Toast.makeText(a, s, Toast.LENGTH_LONG).show();
+              }
+
+              // Tap the original (hidden) button, works with any kind of listener
+              private void tap(View content, View v) {
+                  int[] p = new int[2], c = new int[2];
+                  v.getLocationInWindow(p);
+                  content.getLocationInWindow(c);
+                  float x = p[0] - c[0] + v.getWidth() / 2f, y = p[1] - c[1] + v.getHeight() / 2f;
+                  long t = SystemClock.uptimeMillis();
+                  MotionEvent down = MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0);
+                  MotionEvent up = MotionEvent.obtain(t, t + 40, MotionEvent.ACTION_UP, x, y, 0);
+                  content.dispatchTouchEvent(down);
+                  content.dispatchTouchEvent(up);
+                  down.recycle();
+                  up.recycle();
+              }
+
+
+              private void build(View content, View back, View title, View avatar,
+                                     List<String> texts, List<View> actions) {
+                      int[] p = new int[2];
+                      back.getLocationInWindow(p);
+                      int top = p[1] + back.getHeight() / 2 - dp(24);
+                      overlay = new FrameLayout(a);
+                      overlay.setClipChildren(false);
+
+                      add(button(content, "\u2039", 34, v -> tap(content, back)),
+                          dp(48), dp(48), Gravity.TOP | Gravity.LEFT, dp(14), top);
+                      add(button(content, "\u22EF", 24, v -> {
+                          PopupMenu m = new PopupMenu(a, v);
+                          for (int i = 0; i < actions.size(); i++) {
+                              CharSequence n = actions.get(i).getContentDescription();
+                              m.getMenu().add(0, i, i, n != null ? n : "Action " + (i + 1));
+                          }
+                          m.setOnMenuItemClickListener(item -> {
+                              tap(content, actions.get(item.getItemId()));
+                              return true;
+                          });
+                          m.show();
+                      }), dp(48), dp(48), Gravity.TOP | Gravity.RIGHT, dp(14), top);
+
+                      FrameLayout pill = new FrameLayout(a);
+                      Glass bg = new Glass(a, content);
+                      glass.add(bg);
+                      pill.addView(bg, -1, -1);
+                  shadow(pill);
+                      TextView name = new TextView(a);
+                      name.setText(texts.get(0) + " \u203A" + (texts.size() > 1 ? "\n" + texts.get(1) : ""));
+                      name.setTextSize(13);
+                      name.setTypeface(Typeface.DEFAULT_BOLD);
+                      name.setGravity(Gravity.CENTER);
+                      name.setMaxLines(2);
+                      name.setPadding(dp(16), dp(6), dp(16), dp(6));
+                      pill.addView(name, -2, -2);
+                      pill.setOnClickListener(v -> tap(content, title));
+                      add(pill, -2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, top + dp(44));
+
+                      if (avatar != null) {
+                          final View src = avatar;
+                          View face = new View(a) {
+                              @Override protected void onDraw(Canvas c) {
+                                  Path circle = new Path();
+                                  circle.addCircle(getWidth() / 2f, getHeight() / 2f, getWidth() / 2f, Path.Direction.CW);
+                                  c.clipPath(circle);
+                                  c.scale(getWidth() / (float) src.getWidth(), getHeight() / (float) src.getHeight());
+                                  src.draw(c);
+                              }
+                          };
+                          face.setOnClickListener(v -> tap(content, title));
+                          add(face, dp(50), dp(50), Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, top - dp(4));
+                      }
+
+                      root.addView(overlay, -1, -1);
+                      hidden.add(back);
+                      hidden.add(title);
+                  if (avatar != null) hidden.add(avatar);
+                  List<View> all = new ArrayList<>();
+                  collect(content, all);
+                  for (View v : all) {
+                      if (v instanceof TextView
+                          && texts.contains(((TextView) v).getText().toString())) {
+                          int[] q = new int[2];
+                          v.getLocationInWindow(q);
+                          if (q[1] < root.getHeight() * 0.12f) hidden.add(v);
+                      }
+                  }
+                      hidden.addAll(actions);
+                      for (View v : hidden) v.setAlpha(0f);
+                  }
+
+                  private View button(View content, String icon, int size, View.OnClickListener click) {
+                      FrameLayout f = new FrameLayout(a);
+                      Glass bg = new Glass(a, content);
+                      glass.add(bg);
+                      f.addView(bg, -1, -1);
+                      TextView t = new TextView(a);
+                      t.setText(icon);
+                      t.setTextSize(size);
+                      t.setGravity(Gravity.CENTER);
+                      t.setIncludeFontPadding(false);
+                      f.addView(t, -1, -1);
+                      f.setOnClickListener(click);
+                  shadow(f);
+                      return f;
+                  }
+
+                  private void shadow(View v) {
+                  v.setOutlineProvider(new ViewOutlineProvider() {
+                      @Override public void getOutline(View view, Outline o) {
+                          o.setRoundRect(0, 0, view.getWidth(), view.getHeight(),
+                              Math.min(view.getWidth(), view.getHeight()) / 2f);
+                          o.setAlpha(0.6f);
+                      }
+                  });
+                  v.setElevation(dp(8));
+              }
+
+              private void add(View v, int w, int h, int gravity, int side, int top) {
+                      FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, h, gravity);
+                      lp.setMargins(side, top, side, 0);
+                      overlay.addView(v, lp);
+                  }
+
+                  private void clear() {
+                      for (View v : hidden) v.setAlpha(1f);
+                      hidden.clear();
+                      glass.clear();
+                      if (overlay != null) root.removeView(overlay);
+                      overlay = null;
+                      key = "";
+                  }
+
+                  private void collect(View v, List<View> out) {
+                      if (!v.isShown()) return;
+                      out.add(v);
+                      if (v instanceof ViewGroup) {
+                          ViewGroup g = (ViewGroup) v;
+                          for (int i = 0; i < g.getChildCount(); i++) collect(g.getChildAt(i), out);
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IGGlass-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
